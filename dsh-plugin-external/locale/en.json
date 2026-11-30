@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "title": "External models",
+    "description": "A floating sidecar window that hands subtasks to external models such as Qwen, with a configurable model list and involvement level.",
+    "detail": "docs/DETAIL.md"
+  },
+  "button": {
+    "open": "Sidecar",
+    "close": "Hide"
+  },
+  "panel": {
+    "title": "External models",
+    "empty": "No models yet. Add one in Settings → External models",
+    "placeholder": "Hand over a task, e.g. draw a cover image",
+    "send": "Send",
+    "sending": "Waiting for reply…",
+    "autoSend": "Involvement: low (send automatically)",
+    "manualSend": "Involvement: high (review before sending)"
+  }
+}

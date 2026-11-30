@@ -1,0 +1,498 @@
+'use strict'
+const fs = require('fs')
+const path = require('path')
+const { execFile } = require('child_process')
+
+// 模型默认写的多是 PowerShell 语法，所以命令交给 PowerShell 执行（cmd 的 dir/type 在 PS 里也有别名）
+const PS = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+const PS_PREFIX = '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; '
+
+const MAX_READ_CHARS = 30_000
+const MAX_CMD_CHARS = 12_000
+const CMD_TIMEOUT = 60_000
+
+function safeJoin(root, p) {
+  const target = path.resolve(root, p || '.')
+  const rel = path.relative(root, target)
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`路径越界：${p}（只能在工作区内操作）`)
+  }
+  return target
+}
+
+/**
+ * 解析工具参数。模型偶尔会把 arguments 生成坏：末尾多一个 }、或长内容被截断。
+ * 直接 JSON.parse 失败就静默变成空对象，会表现为「参数 undefined」，非常难排查。
+ */
+function parseArgs(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return {}
+  try { return JSON.parse(s) } catch {}
+
+  // 修法一：末尾多余的闭合括号
+  let t = s
+  for (let i = 0; i < 5 && t.length; i++) {
+    if (!/[}\]]$/.test(t)) break
+    t = t.slice(0, -1).trim()
+    try { return JSON.parse(t) } catch {}
+  }
+
+  // 修法二：被截断的长内容，补回结尾
+  for (const suffix of ['"}', '"}]', '"} }', '}}']) {
+    try { return JSON.parse(s.endsWith('"') ? s + '}' : s + suffix) } catch {}
+  }
+
+  // 修法三：从尾部逐字裁剪后补齐
+  for (let cut = 1; cut <= 40 && cut < s.length; cut++) {
+    const base = s.slice(0, s.length - cut).trim()
+    for (const suffix of ['"}', '"} }', '"}}']) {
+      try { return JSON.parse(base + suffix) } catch {}
+    }
+  }
+  return null
+}
+
+const WEB_SEARCH = {
+  type: 'function',
+  function: {
+    name: 'web_search',
+    description:
+      '联网检索实时信息。用于新闻、价格、版本号、天气、赛事等有时效性的问题。' +
+      'query 用 3~6 个词的简短自然语言，例如「人工智能 最新消息」「AI 日报」「英伟达 股价」。' +
+      '不要在 query 里写年份、日期、site:、OR —— 这些会让搜索结果严重跑偏。' +
+      '如果结果不相关，最多换一次问法；还不行就如实告诉用户没查到，不要反复重试，绝不编造。',
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string', description: '简短的自然语言检索词，不要带年份/日期/搜索语法' } },
+      required: ['query']
+    }
+  }
+}
+
+const GENERATE_IMAGE = {
+  type: 'function',
+  function: {
+    name: 'generate_image',
+    description:
+      '用图像模型画一张图并保存到工作区。生成很慢，通常 30~90 秒，要耐心等。' +
+      '适合做配图、封面、插图、示意图。画文字不要指望它，图像模型写不清楚汉字。',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '画面描述，中文英文都行，越具体越好（主体、风格、光线、构图）' },
+        filename: { type: 'string', description: '保存的文件名，例如 cover.png；不填自动生成' }
+      },
+      required: ['prompt']
+    }
+  }
+}
+
+const SCHEMAS = [
+  {
+    type: 'function',
+    function: {
+      name: 'list_files',
+      description: '列出工作区某个目录下的文件与子目录。',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string', description: '相对工作区的目录路径，默认 "."' } }
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: '读取工作区内的文本文件内容。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '相对路径' },
+          offset: { type: 'number', description: '起始行号，从 1 开始，可选' },
+          limit: { type: 'number', description: '最多读多少行，可选' }
+        },
+        required: ['path']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: '写入（覆盖或新建）工作区内的文本文件。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '相对路径' },
+          content: { type: 'string', description: '完整文件内容' }
+        },
+        required: ['path', 'content']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_command',
+      description: '在工作区根目录执行一条命令，超时 60 秒。环境是 Windows PowerShell（5.1），用 PowerShell 语法写，别用 bash 语法。',
+      parameters: {
+        type: 'object',
+        properties: { command: { type: 'string', description: '要执行的 PowerShell 命令' } },
+        required: ['command']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'say',
+      description: '在群里发一句话（不结束任务）。用于向用户汇报进展或向其他成员说明。',
+      parameters: {
+        type: 'object',
+        properties: { text: { type: 'string', description: '要说的话' } },
+        required: ['text']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'handoff',
+      description:
+        '把当前任务的后续交给群里另一位成员。交接包会自动带上：原始要求、你的产出、你的交接说明。适合流水线接力。',
+      parameters: {
+        type: 'object',
+        properties: {
+          agent: { type: 'string', description: '接收方成员名' },
+          note: { type: 'string', description: '交接说明：你做了什么、产出在哪、要注意什么、还没做什么' },
+          task: { type: 'string', description: '要求对方做的那一步' }
+        },
+        required: ['agent', 'task']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'ask_user',
+      description:
+        '在一个关键分叉点上停住，请用户拍板。用于方案选择、方向确认。会显示为可点击的决策点。',
+      parameters: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: '你在哪个分叉点上，需要用户决定什么' },
+          options: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '候选方案，2~4 个短语'
+          }
+        },
+        required: ['question']
+      }
+    }
+  }
+]
+
+// ── 电脑操作（默认关闭，设置里开了才出现）
+const SEE_SCREEN = {
+  type: 'function',
+  function: {
+    name: 'see_screen',
+    description:
+      '截取当前屏幕画面并返回图片，用来"看"用户电脑上现在是什么样子。返回里会告诉你图片尺寸和缩放比——后续点击坐标都按这张图的坐标给。',
+    parameters: {
+      type: 'object',
+      properties: {
+        maxWidth: { type: 'number', description: '截图最大宽度，默认 1280。看不清细节时提到 1600' }
+      }
+    }
+  }
+}
+
+const CONTROL_COMPUTER = {
+  type: 'function',
+  function: {
+    name: 'control_computer',
+    description:
+      '直接操作用户的电脑：移动鼠标、点击、拖动、滚轮、输入文字、按快捷键。' +
+      '坐标用 see_screen 那张截图的坐标系（左上角 0,0）。' +
+      '操作用户的东西要谨慎：一次只做一小步，做完用 see_screen 确认结果，别盲目连点。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['click', 'double_click', 'right_click', 'move', 'drag', 'scroll', 'type', 'key'],
+          description: '要做的动作'
+        },
+        x: { type: 'number', description: '横坐标（截图坐标系）' },
+        y: { type: 'number', description: '纵坐标（截图坐标系）' },
+        toX: { type: 'number', description: 'drag 的终点横坐标' },
+        toY: { type: 'number', description: 'drag 的终点纵坐标' },
+        amount: { type: 'number', description: 'scroll 的格数，正数向下、负数向上' },
+        text: { type: 'string', description: 'type 动作要输入的文字（支持中文）' },
+        key: { type: 'string', description: 'key 动作的按键，例如 enter / ctrl+c / alt+tab / f5' }
+      },
+      required: ['action']
+    }
+  }
+}
+
+function summarize(name, args) {
+  switch (name) {
+    case 'list_files': return args.path || '.'
+    case 'read_file': return args.path || ''
+    case 'write_file': return `${args.path} · ${String(args.content || '').length} 字符`
+    case 'run_command': return String(args.command || '').slice(0, 120)
+    case 'say': return String(args.text || '').slice(0, 80)
+    case 'web_search': return String(args.query || '').slice(0, 80)
+    case 'generate_image': return String(args.prompt || '').slice(0, 60)
+    case 'handoff': return `→ ${args.agent}`
+    case 'ask_user': return String(args.question || '').slice(0, 80)
+    case 'see_screen': return '截屏'
+    case 'control_computer': {
+      const a = args.action || ''
+      const pos = args.x !== undefined ? ` (${Math.round(args.x)},${Math.round(args.y)})` : ''
+      const extra = a === 'type' ? ' ' + String(args.text || '').slice(0, 24)
+        : a === 'key' ? ' ' + String(args.key || '')
+        : a === 'scroll' ? ' ' + (args.amount > 0 ? '↓' : '↑') + Math.abs(args.amount || 1) + ' 格'
+        : ''
+      return a + pos + extra
+    }
+    default: return ''
+  }
+}
+
+async function execute(name, rawArgs, ctx) {
+  const args = typeof rawArgs === 'string' ? parseArgs(rawArgs) : (rawArgs || {})
+  if (args === null) {
+    return {
+      text: '你给的 arguments 不是合法 JSON（常见原因：末尾多打了括号，或者内容太长被截断）。' +
+        '请重新调用这个工具，确保 arguments 是一个完整、合法的 JSON 对象。如果内容确实很长，先写前半部分，后面再追加。',
+      ok: false
+    }
+  }
+
+  const root = ctx.root
+
+  switch (name) {
+    case 'see_screen': {
+      const computer = require('./computer')
+      const shot = await computer.capture({
+        maxWidth: Math.min(1920, Math.max(640, Number(args.maxWidth) || 1280))
+      })
+      const title = computer.activeWindow()
+      return {
+        text:
+          `屏幕截图（${shot.width}×${shot.height}，物理像素 ${shot.physicalWidth}×${shot.physicalHeight}）。` +
+          `\n你看到的这张图坐标就是操作坐标：点哪里就用这张图上的 x,y，我会自动换算。` +
+          (title ? `\n当前前台窗口：${title}` : ''),
+        image: { base64: shot.base64, mime: shot.mime },
+        ok: true
+      }
+    }
+
+    case 'control_computer': {
+      if (!ctx.computerEnabled) {
+        return { text: '电脑操作没有开启。请让用户在「设置 → 允许 AI 操作电脑」里打开后再试。', ok: false }
+      }
+      const computer = require('./computer')
+      const action = String(args.action || '')
+      const x = Number(args.x)
+      const y = Number(args.y)
+
+      const needPoint = ['click', 'double_click', 'right_click', 'move', 'drag', 'scroll'].includes(action)
+      if (needPoint && (!Number.isFinite(x) || !Number.isFinite(y))) {
+        return { text: `${action} 需要 x 和 y 坐标（用 see_screen 那张图的坐标系）。`, ok: false }
+      }
+      const last = ctx.lastShot
+      const toPhys = (v, axis) => {
+        if (!last) return v
+        const ratio = axis === 'x' ? last.physicalWidth / last.width : last.physicalHeight / last.height
+        return v * ratio
+      }
+      const px = needPoint ? toPhys(x, 'x') : 0
+      const py = needPoint ? toPhys(y, 'y') : 0
+
+      switch (action) {
+        case 'click':
+          computer.click(px, py, 'left', false)
+          return { text: `已在 (${Math.round(x)}, ${Math.round(y)}) 单击。`, ok: true }
+        case 'double_click':
+          computer.click(px, py, 'left', true)
+          return { text: `已在 (${Math.round(x)}, ${Math.round(y)}) 双击。`, ok: true }
+        case 'right_click':
+          computer.click(px, py, 'right', false)
+          return { text: `已在 (${Math.round(x)}, ${Math.round(y)}) 右键。`, ok: true }
+        case 'move':
+          computer.moveMouse(px, py)
+          return { text: `鼠标已移到 (${Math.round(x)}, ${Math.round(y)})。`, ok: true }
+        case 'drag': {
+          const tx = Number(args.toX)
+          const ty = Number(args.toY)
+          if (!Number.isFinite(tx) || !Number.isFinite(ty)) return { text: 'drag 需要 toX 和 toY。', ok: false }
+          computer.drag(px, py, toPhys(tx, 'x'), toPhys(ty, 'y'))
+          return { text: `已从 (${Math.round(x)},${Math.round(y)}) 拖到 (${Math.round(tx)},${Math.round(ty)})。`, ok: true }
+        }
+        case 'scroll':
+          computer.scroll(px, py, Number(args.amount) || 3)
+          return { text: `已在 (${Math.round(x)}, ${Math.round(y)}) 滚动 ${Number(args.amount) || 3} 格。`, ok: true }
+        case 'type':
+          computer.typeText(String(args.text || ''))
+          return { text: `已输入：${String(args.text || '').slice(0, 60)}`, ok: true }
+        case 'key':
+          computer.pressKey(String(args.key || ''))
+          return { text: `已按 ${args.key}。`, ok: true }
+        default:
+          return { text: `不认识的 action：${action}`, ok: false }
+      }
+    }
+
+    case 'list_files': {
+      const dir = safeJoin(root, args.path)
+      const entries = fs.readdirSync(dir, { withFileTypes: true })
+      if (!entries.length) return { text: '（空目录）', ok: true }
+      const lines = entries
+        .filter(e => e.name !== 'node_modules' && e.name !== '.git')
+        .map(e => (e.isDirectory() ? `[目录] ${e.name}/` : `${e.name}  (${fs.statSync(path.join(dir, e.name)).size} B)`))
+      return { text: lines.join('\n'), ok: true }
+    }
+
+    case 'read_file': {
+      if (typeof args.path !== 'string' || !args.path.trim()) {
+        return { text: '缺少参数 path。', ok: false }
+      }
+      const file = safeJoin(root, args.path)
+      const stat = fs.statSync(file)
+      if (stat.isDirectory()) return { text: '这是一个目录，请用 list_files。', ok: false }
+      if (stat.size > 2_000_000) return { text: `文件太大（${stat.size} B），拒绝读取。`, ok: false }
+      let content = fs.readFileSync(file, 'utf8')
+      if (args.offset || args.limit) {
+        const all = content.split(/\r?\n/)
+        const start = Math.max(1, Number(args.offset) || 1) - 1
+        const end = args.limit ? start + Number(args.limit) : all.length
+        content = all.slice(start, end).map((l, i) => `${start + i + 1}\t${l}`).join('\n')
+      }
+      if (content.length > MAX_READ_CHARS) content = content.slice(0, MAX_READ_CHARS) + '\n…（已截断）'
+      return { text: content || '（空文件）', ok: true }
+    }
+
+    case 'write_file': {
+      if (typeof args.path !== 'string' || !args.path.trim()) {
+        return { text: '缺少参数 path。正确格式：{"path":"文件名","content":"内容"}', ok: false }
+      }
+      if (typeof args.content !== 'string') {
+        return { text: '缺少参数 content（必须是字符串）。正确格式：{"path":"文件名","content":"内容"}', ok: false }
+      }
+      const file = safeJoin(root, args.path)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, args.content, 'utf8')
+      return { text: `已写入 ${args.path}（${args.content.length} 字符）`, ok: true }
+    }
+
+    case 'run_command': {
+      const cmd = String(args.command || '').trim()
+      if (!cmd) return { text: '命令为空', ok: false }
+      const out = await new Promise(resolve => {
+        execFile(
+          PS,
+          ['-NoProfile', '-NonInteractive', '-Command', PS_PREFIX + cmd],
+          { cwd: root, timeout: CMD_TIMEOUT, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+          (err, stdout, stderr) => {
+            let s = ''
+            if (stdout) s += stdout
+            if (stderr) s += (s ? '\n[stderr]\n' : '[stderr]\n') + stderr
+            if (err) {
+              if (err.killed || err.signal) s += '\n[超时或被杀掉，退出码 ' + (err.code ?? 1) + ']'
+              else s += `\n[退出码 ${err.code ?? 1}]`
+            }
+            resolve(s || '（无输出）')
+          }
+        )
+      })
+      return { text: out.length > MAX_CMD_CHARS ? out.slice(0, MAX_CMD_CHARS) + '\n…（已截断）' : out, ok: true }
+    }
+
+    case 'say': {
+      ctx.emit({ type: 'agent_say', agentId: ctx.agent.id, text: String(args.text || '') })
+      return { text: '已发送', ok: true }
+    }
+
+    case 'web_search': {
+      const q = String(args.query || '').trim()
+      if (!q) return { text: '检索词为空', ok: false }
+      if (!ctx.webSearch) return { text: '当前通道没有开启联网检索能力。', ok: false }
+      const r = await ctx.webSearch(q)
+      return { text: r, ok: true }
+    }
+
+    case 'generate_image': {
+      const prompt = String(args.prompt || '').trim()
+      if (!prompt) return { text: '缺少参数 prompt（画面描述）。', ok: false }
+
+      if (!ctx.generateImage) {
+        return {
+          text:
+            '这个群现在**没有配置图像模型**，所以画不了图。这不是你的能力问题。\n' +
+            '请这样告诉用户：打开「设置」→ 找到该成员的通道 → 在「绘图」一栏填一个图像模型名（例如 qwen-image-3.0），保存后就能画。\n' +
+            '如果群里有其他成员的通道路径支持画图，也可以用 handoff 交给它。',
+          ok: false
+        }
+      }
+
+      const started = Date.now()
+      ctx.emit({ type: 'system', text: `${ctx.agent.name} 正在生成图片，通常要 30~90 秒…` })
+
+      let imgUrl
+      try {
+        imgUrl = await ctx.generateImage(prompt)
+      } catch (err) {
+        return { text: '图像生成失败：' + (err?.message || err), ok: false }
+      }
+
+      const name = String(args.filename || `image-${Date.now()}.png`)
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .replace(/^(?!.*\.)/, '') || `image-${Date.now()}.png`
+      const safeName = /\.[a-z0-9]{2,5}$/i.test(name) ? name : name + '.png'
+      const file = safeJoin(root, safeName)
+
+      let bytes = 0
+      try {
+        if (imgUrl.startsWith('data:')) {
+          const b64 = imgUrl.split(',')[1] || ''
+          const buf = Buffer.from(b64, 'base64')
+          fs.writeFileSync(file, buf)
+          bytes = buf.length
+        } else {
+          const r = await fetch(imgUrl, { signal: AbortSignal.timeout(60_000) })
+          if (!r.ok) throw new Error('下载图片失败 HTTP ' + r.status)
+          const buf = Buffer.from(await r.arrayBuffer())
+          fs.writeFileSync(file, buf)
+          bytes = buf.length
+        }
+      } catch (err) {
+        return { text: '图片生成成功但保存失败：' + (err?.message || err) + `\n图片链接（临时有效）：${imgUrl}`, ok: false }
+      }
+
+      return {
+        text: `已生成并保存为 ${safeName}（${(bytes / 1024).toFixed(0)} KB，耗时 ${((Date.now() - started) / 1000).toFixed(0)}s）`,
+        ok: true
+      }
+    }
+
+    case 'handoff': {
+      const res = await ctx.handoff(String(args.agent || ''), String(args.note || ''), String(args.task || ''))
+      return { text: res, ok: true }
+    }
+
+    case 'ask_user': {
+      const answer = await ctx.askUser(String(args.question || ''), Array.isArray(args.options) ? args.options : [])
+      return { text: `用户选择了：${answer}`, ok: true }
+    }
+
+    default:
+      return { text: `未知工具：${name}`, ok: false }
+  }
+}
+
+module.exports = { SCHEMAS, WEB_SEARCH, GENERATE_IMAGE, SEE_SCREEN, CONTROL_COMPUTER, execute, summarize, safeJoin, parseArgs }

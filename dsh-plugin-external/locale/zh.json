@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "title": "协作模型",
+    "description": "在对话区开一个浮动小窗，把子任务交给千问等外部模型并取回结果。可配置模型清单与用户参与强度。",
+    "detail": "docs/DETAIL.md"
+  },
+  "button": {
+    "open": "协作",
+    "close": "收起"
+  },
+  "panel": {
+    "title": "协作模型",
+    "empty": "还没有配置模型，去「设置 → 协作模型」添加一个",
+    "placeholder": "把任务交给它，例如：画一张封面图",
+    "send": "发送",
+    "sending": "等待回复…",
+    "autoSend": "参与度：低（自动发送）",
+    "manualSend": "参与度：高（先给我看再发）"
+  }
+}

@@ -1,0 +1,8 @@
+- insert:
+    - id: external-ai
+      name: '@local/dsh-external-ai'
+      config:
+        enabled: true
+        involvement: high
+        port: 47823
+        models: []

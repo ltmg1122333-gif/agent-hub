@@ -1,0 +1,24 @@
+# 本地设置、依赖与构建产物
+node_modules/
+dist/
+package-lock.json
+
+# 运行期数据（含 API Key，绝不入库）
+*.log
+.env
+.env.local
+config.json
+.dsh-external-ai.json
+
+# 开发过程产物
+shots/
+output/
+probe/
+*.png
+!app/build/icon.png
+*.jpg
+*.jpeg
+
+# 系统垃圾
+.DS_Store
+Thumbs.db

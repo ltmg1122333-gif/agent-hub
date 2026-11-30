@@ -1,0 +1,943 @@
+'use strict'
+const fs = require('fs')
+const path = require('path')
+const crypto = require('crypto')
+const llm = require('./llm')
+const tools = require('./tools')
+const search = require('./search')
+const store = require('./store')
+const { SnapshotStore } = require('./snapshot')
+
+const PALETTE = ['#4aa8ff', '#ffb454', '#8b7bff', '#3ddc97', '#ff6b8b', '#38d0d0', '#ffd23d', '#9aa4b2']
+const MAX_SNAPSHOTS = 30
+
+const uid = (p = 'x') => p + '-' + crypto.randomBytes(4).toString('hex')
+const clone = (v) => structuredClone(v)
+
+class Runtime {
+  constructor(emit) {
+    this.rawEmit = emit
+    this.seq = 0
+    this.cfg = null
+    this.agents = new Map()
+    this.rootWorkspace = ''   // 工作区的默认存放位置
+    this.workspace = ''       // 当前工作区目录
+    this.workspaces = []      // [{ id, name, path }]
+    this.activeWsId = ''
+    this.logs = []            // 当前工作区的消息流水，用于切回来 / 重启后还原界面
+    this.snap = null          // 文件快照
+    this._snapWs = ''
+    this.snapshots = []
+  }
+
+  emit(e) {
+    this.seq++
+    const ev = { seq: this.seq, at: Date.now(), ...e }
+    // 把成员名一起记进去：以后成员被删了，历史消息也还认得出是谁说的
+    if (ev.agentId && !ev.agentName) {
+      const a = this.agents.get(ev.agentId)
+      if (a) ev.agentName = a.name
+    }
+    if (ev.type !== 'ws_switch') {
+      this.logs.push(ev)
+      if (this.logs.length > 900) this.logs.splice(0, 300)
+      this.scheduleSave()
+    }
+    try { this.rawEmit(ev) } catch (err) { console.error('[emit]', err) }
+  }
+
+  /** 文件快照：工作区换了才重建，别每次保存设置都重来一遍 */
+  ensureSnap() {
+    if (!this.workspace) return
+    if (this._snapWs === this.workspace && this.snap) return
+    this.snap = new SnapshotStore(this.workspace)
+    this.snap.init()
+    this._snapWs = this.workspace
+    this.emit({ type: 'snap_state', kind: this.snap.kind, reason: this.snap.reason })
+  }
+
+  // ────────────────────────────── 对话持久化
+
+  sessionFile(wsId) {
+    const ws = this.workspaces.find(w => w.id === wsId)
+    if (!ws || !ws.path) return null
+    return path.join(ws.path, '.hub', 'session.json')
+  }
+
+  saveSession(wsId = this.activeWsId) {
+    if (!wsId) return
+    const file = this.sessionFile(wsId)
+    if (!file) return
+    try {
+      const agents = {}
+      for (const [id, a] of this.agents) {
+        // 不存运行期的 checkpoint 快照（那些是 history 的副本，太占地方，重启后也用不上）
+        agents[id] = { history: a.history, trail: a.trail }
+      }
+      let data = { version: 1, savedAt: Date.now(), agents, logs: this.logs }
+      let text = JSON.stringify(data)
+
+      // 太大就只留最近的消息流水，别把文件撑爆
+      if (text.length > 8_000_000) {
+        data.logs = this.logs.slice(-200)
+        text = JSON.stringify(data)
+      }
+
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, text, 'utf8')
+      this._lastSaveAt = Date.now()
+    } catch (err) {
+      console.error('[session] 保存失败', err)
+    }
+  }
+
+  loadSession(wsId) {
+    const file = this.sessionFile(wsId)
+    if (!file || !fs.existsSync(file)) return null
+    try {
+      let raw = fs.readFileSync(file, 'utf8')
+      if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1)
+      return JSON.parse(raw)
+    } catch (err) {
+      console.error('[session] 读取失败', err)
+      return null
+    }
+  }
+
+  scheduleSave() {
+    if (this._saveTimer) clearTimeout(this._saveTimer)
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null
+      this.saveSession()
+    }, 1500)
+  }
+
+  /** 退出前把没落盘的写掉 */
+  flush() {
+    if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null }
+    this.saveSession()
+  }
+
+  // ────────────────────────────── 工作区
+
+  /** 首次启动 / 没有工作区时，给一个默认的 */
+  ensureWorkspaces(cfg) {
+    const list = Array.isArray(cfg.workspaces) ? cfg.workspaces.filter(w => w && w.id && w.path) : []
+    if (list.length) return list
+
+    const dir = path.join(store.workspaceRoot(), '我的工作区')
+    try { fs.mkdirSync(dir, { recursive: true }) } catch {}
+    return [{ id: 'w-default', name: '我的工作区', path: dir }]
+  }
+
+  saveCurrentWs() {
+    this.saveSession(this.activeWsId)
+  }
+
+  loadWs(id) {
+    const data = this.loadSession(id)
+    for (const [aid, a] of this.agents) {
+      if (a.status !== 'idle') { try { a._abort?.abort() } catch {} }
+      const s = data?.agents?.[aid]
+      a.history = s?.history || []
+      a.trail = s?.trail || []
+      a.snapshots = []
+      a.inbox = []
+      a.status = 'idle'
+      a._resolve = null
+      a._answer = null
+    }
+    this.logs = data?.logs || []
+  }
+
+  switchWorkspace(id) {
+    const ws = this.workspaces.find(w => w.id === id)
+    if (!ws || id === this.activeWsId) return false
+
+    this.saveCurrentWs()
+    this.activeWsId = id
+    this.workspace = ws.path
+    try { fs.mkdirSync(this.workspace, { recursive: true }) } catch {}
+    this.loadWs(id)
+    this.snapshots = []
+    this._snapWs = ''
+    this.ensureSnap()
+
+    store.save({ activeWorkspace: id })
+    this.emit({ type: 'ws_switch', state: this.getState(), logs: this.logs.slice(-500), name: ws.name })
+    return true
+  }
+
+  createWorkspace(name, dirPath) {
+    const clean = String(name || '').trim()
+    if (!clean) throw new Error('工作区名字不能为空')
+
+    let dir = String(dirPath || '').trim()
+    if (!dir) dir = path.join(this.rootWorkspace, clean.replace(/[\\/:*?"<>|]/g, '_'))
+    try { fs.mkdirSync(dir, { recursive: true }) } catch (e) { throw new Error('目录创建失败：' + e.message) }
+
+    const ws = { id: 'w-' + Date.now().toString(36), name: clean, path: dir }
+    this.workspaces.push(ws)
+    this.cfg.workspaces = this.workspaces
+    store.save({ workspaces: this.workspaces })
+    this.emit({ type: 'workspaces', workspaces: this.workspaces })
+    this.switchWorkspace(ws.id)
+    return ws
+  }
+
+  removeWorkspace(id) {
+    const i = this.workspaces.findIndex(w => w.id === id)
+    if (i < 0 || this.workspaces.length <= 1) return false
+    this.workspaces.splice(i, 1)
+    this.cfg.workspaces = this.workspaces
+    store.save({ workspaces: this.workspaces })
+    this.emit({ type: 'workspaces', workspaces: this.workspaces })
+    if (this.activeWsId === id) this.switchWorkspace(this.workspaces[0].id)
+    return true
+  }
+
+  // ────────────────────────────── 配置
+
+  configure(cfg) {
+    this.cfg = cfg
+    this.rootWorkspace = store.workspaceRoot()
+    this.workspaces = this.ensureWorkspaces(cfg)
+    cfg.workspaces = this.workspaces
+
+    // 首次启动：落到上次用过的那个工作区
+    if (!this.activeWsId) {
+      const active = this.workspaces.find(w => w.id === cfg.activeWorkspace) || this.workspaces[0]
+      this.activeWsId = active.id
+      this.workspace = active.path
+      try { fs.mkdirSync(this.workspace, { recursive: true }) } catch {}
+    } else if (!this.workspace) {
+      const active = this.workspaces.find(w => w.id === this.activeWsId) || this.workspaces[0]
+      this.activeWsId = active.id
+      this.workspace = active.path
+    }
+
+    // 启动时把上次的对话读回来
+    const session = this.activeWsId ? this.loadSession(this.activeWsId) : null
+
+    const prev = this.agents
+    const next = new Map()
+    cfg.agents.forEach((a, i) => {
+      const old = prev.get(a.id)
+      const saved = session?.agents?.[a.id]
+      next.set(a.id, {
+        id: a.id,
+        name: a.name || `成员${i + 1}`,
+        color: a.color || PALETTE[i % PALETTE.length],
+        providerId: a.providerId,
+        model: a.model,
+        system: a.system || '',
+        maxSteps: Number(a.maxSteps) || cfg.maxSteps || 14,
+        history: old?.history || saved?.history || [],
+        inbox: old?.inbox || [],
+        status: old?.status || 'idle',
+        trail: old?.trail || saved?.trail || [],
+        snapshots: old?.snapshots || [],
+        origin: old?.origin || '',
+        _resolve: null,
+        _answer: null,
+        _abort: null,
+        _killed: false,
+        _handedOff: false
+      })
+    })
+    this.agents = next
+
+    if (session?.logs?.length && !this.logs.length) this.logs = session.logs
+    this.ensureSnap()
+  }
+
+  provider(agent) {
+    return (this.cfg.providers || []).find(p => p.id === agent.providerId) || null
+  }
+
+  findAgent(name) {
+    const n = String(name || '').trim().replace(/^@/, '')
+    return [...this.agents.values()].find(a => a.name === n) ||
+      [...this.agents.values()].find(a => a.name.toLowerCase() === n.toLowerCase()) || null
+  }
+
+  getState() {
+    return {
+      workspace: this.workspace,
+      rootWorkspace: this.rootWorkspace,
+      workspaces: this.workspaces.map(w => ({ id: w.id, name: w.name, path: w.path })),
+      activeWsId: this.activeWsId,
+      snap: this.snap ? { kind: this.snap.kind, reason: this.snap.reason } : { kind: 'none', reason: '' },
+      maxSteps: this.cfg?.maxSteps || 14,
+      roster: [...this.agents.values()].map(a => ({
+        id: a.id, name: a.name, color: a.color, status: a.status,
+        model: a.model, provider: this.provider(a)?.name || '未绑定'
+      })),
+      snapshots: this.snapshots
+    }
+  }
+
+  // ────────────────────────────── 系统提示词
+
+  systemPrompt(agent) {
+    const others = [...this.agents.values()].filter(a => a.id !== agent.id).map(a => a.name)
+    const prov = this.provider(agent)
+    const now = new Date()
+    const stamp = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+    return [
+      `你是「${agent.name}」，一个多 Agent 群聊协作平台上的成员。`,
+      others.length ? `群里还有：${others.join('、')}。` : '',
+      `工作区（你的所有文件操作都限制在这个目录里，路径一律相对它，不要用绝对路径）：${this.workspace}`,
+      `当前时间：${stamp}（Asia/Shanghai）。这是真实时间，你训练数据里的「最近」都已经过时了——凡是「今天/本周/最新/最近」都以这个时间为准。`,
+      '',
+      '工作规则：',
+      '1. 用中文，简洁直接。不寒暄、不客套、不复述别人说过的话。',
+      '2. 要动手就用工具，不要只给方案或只描述你打算怎么做。',
+      '3. run_command 跑的是 Windows PowerShell（不是 bash / cmd）：用 PowerShell 语法，例如 Get-Content、Select-Object、curl.exe。',
+      '4. 一次只推进一小步，做完马上停下汇报，不要一口气连做十几步。',
+      '5. 遇到真正需要用户拍板的分叉点（选哪个方案、往哪个方向走），用 ask_user 停下来问，写清你在哪个分叉点上。',
+      '6. 如果这活该交给另一位成员接着做，用 handoff：写清你做了什么、产出在哪、对方要做什么。',
+      '7. 用户可能在你干活的任何时候插话；插话会优先于你当前的计划。',
+      '8. 不要臆造事实。不确定的数字、日期、来源宁可不说。',
+      prov?.enableSearch
+        ? `9. 你有一个 web_search 工具可以联网检索。涉及近期新闻、价格、版本号、天气等时效性问题时必须用它。检索词用简短的通用说法（如「人工智能 最新消息」「AI 日报」），不要写具体日期，也不要只写几个字——太短会被搜索引擎拆词，返回无关的词条解释。查不到就说查不到，绝不编造来源和日期。`
+        : '',
+      prov?.imageModel
+        ? '10. 你有一个 generate_image 工具可以画图（生成要 30~90 秒）。需要配图、封面、插图时直接用它，不要说自己没有绘图能力。'
+        : '10. 你有一个 generate_image 工具，但当前通道还没配图像模型，调用它会返回「去哪配」的提示——遇到画图需求就直接调用它，然后把提示转达给用户，不要自己编造「我没有这个能力」。',
+      agent.permission === 'read'
+        ? '11. 你的权限是「只读」：只能读文件、查资料，没有写文件和执行命令的权限。需要动手改造东西时，用 handoff 交给有权限的成员，不要抱怨。'
+        : '',
+      (agent.permission || 'standard') === 'standard'
+        ? '11. 你执行命令（run_command）前会先请用户确认。被拒绝了就换个办法，不要反复重试同一条命令。'
+        : '',
+      agent.system ? `\n补充设定：${agent.system}` : '',
+      this.cfg.computerUse && agent.permission !== 'read'
+        ? [
+            '12. 你可以操作这台电脑（用户已在设置里开启）：',
+            '   - see_screen 截一张屏幕，看清现在是什么界面',
+            '   - control_computer 移动鼠标、点击、拖动、滚轮、打字、按快捷键',
+            '   用法：先 see_screen → 想清楚点哪里 → 只做一小步 → 再 see_screen 确认结果 → 再下一步。',
+            '   坐标一律用 see_screen 那张图上的像素坐标，我会自动换算，不要自己估算物理分辨率。',
+            '   不要连续盲点、不要一次做一大串动作；每步都确认后再继续。找不到目标就停下问用户，别乱点。'
+          ].join('\n')
+        : ''
+    ].filter(Boolean).join('\n')
+  }
+
+  // ────────────────────────────── 派发
+
+  async send({ targets, mode, text }) {
+    const list = (targets || []).map(id => this.agents.get(id)).filter(Boolean)
+    if (!list.length) { this.emit({ type: 'error', text: '请先选择接收对象' }); return }
+    const clean = String(text || '').trim()
+    if (!clean) return
+    this.emit({ type: 'user_echo', text: clean, targets: list.map(a => a.id), mode })
+
+    if (mode === 'chain' && list.length > 1) return this.runChain(list, clean)
+    await Promise.all(list.map(a => this.run(a, clean, { origin: clean })))
+  }
+
+  async runChain(list, text) {
+    let carry = null
+    for (let i = 0; i < list.length; i++) {
+      const agent = list[i]
+      const pos = `第 ${i + 1} 环，共 ${list.length} 环`
+
+      const input = i === 0
+        ? (list.length > 1
+            ? [
+                text,
+                '',
+                `【注意：这是接力的第 1 环，共 ${list.length} 环】`,
+                `后面还有 ${list.slice(1).map(a => a.name).join('、')} 接着做。`,
+                '你只做自己这一环该做的事（通常是把资料查准、把基础版本搭出来），不必追求最终成品，也别把后面人的活抢着干完。',
+                '做完简要说明：你交付了什么、产出在哪个文件。'
+              ].join('\n')
+            : text)
+        : [
+            `【接力 · 你是${pos}】`,
+            `上游成员：${carry.from}`,
+            '',
+            '【上游做了什么】',
+            carry.out,
+            '',
+            '【整条链要完成的事】',
+            text,
+            '',
+            '【你这一步】',
+            '不要重复上游已经做完的事。在它产出的基础上继续推进（比如它查了资料，你就基于资料做出成品）。',
+            '做完后说清：你新增了什么、最终产出在哪个文件。'
+          ].join('\n')
+
+      await this.run(agent, input, { origin: text })
+
+      // 它自己用 handoff 把活交出去了：下家已经被触发，chain 不要再推一遍，否则任务包会堆在收件箱里没人处理
+      if (agent._handedOff) {
+        this.emit({ type: 'system', text: `${agent.name} 主动用 handoff 交接了，链条不再自动推进。` })
+        return
+      }
+
+      carry = { from: agent.name, out: this.handoffSummary(agent) }
+    }
+    this.emit({ type: 'system', text: `链条完成：${list.map(a => a.name).join(' → ')}` })
+  }
+
+  /** 交接包里的「上游做了什么」：最近几条回复 + 写过哪些文件 */
+  handoffSummary(agent) {
+    const texts = agent.history
+      .filter(m => m.role === 'assistant' && m.content && String(m.content).trim())
+      .slice(-2)
+      .map(m => String(m.content).slice(0, 500))
+
+    const files = [...new Set(
+      agent.trail
+        .filter(t => /write_file/i.test(t.kind))
+        .map(t => (t.summary.match(/write_file\s+(\S+)/) || [])[1])
+        .filter(Boolean)
+    )]
+
+    const parts = []
+    if (texts.length) parts.push(texts.join('\n---\n'))
+    if (files.length) parts.push(`已写入文件：${files.join('、')}`)
+    if (!parts.length) parts.push('（没有文字产出，请查看工作区里的文件）')
+    return parts.join('\n\n')
+  }
+
+  lastAnswer(agent) {
+    for (let i = agent.history.length - 1; i >= 0; i--) {
+      const m = agent.history[i]
+      if (m.role === 'assistant' && m.content) return m.content
+    }
+    return ''
+  }
+
+  async run(agent, text, meta = {}) {
+    if (agent.status !== 'idle') {
+      agent.inbox.push({ id: uid('m'), text, at: Date.now() })
+      this.emit({ type: 'queued', agentId: agent.id, text })
+      return
+    }
+
+    const prov = this.provider(agent)
+    if (!prov || !String(prov.baseUrl || '').trim()) {
+      this.emit({ type: 'error', text: `${agent.name} 还没绑定可用的 API 通道，请点右上角「设置」。` })
+      return
+    }
+
+    agent.status = 'running'
+    agent.origin = meta.origin || text
+    agent._killed = false
+    agent._handedOff = false
+    agent._searchCount = 0
+    agent._abort = new AbortController()
+    agent.trail = []
+    this.emit({ type: 'agent_status', agentId: agent.id, status: 'running' })
+    this.emit({ type: 'agent_msg', agentId: agent.id, text, role: 'task', final: false, echo: text === (meta.origin || text) })
+
+    agent.history.push({ role: 'user', content: text })
+    this.pushSnapshot(agent, '任务起点')
+
+    try {
+      await this.loop(agent, prov)
+    } catch (err) {
+      if (!agent._killed) {
+        this.emit({ type: 'error', agentId: agent.id, text: `${agent.name} 出错：${err?.message || err}` })
+      }
+    } finally {
+      agent.status = 'idle'
+      agent._abort = null
+      this.emit({ type: 'agent_status', agentId: agent.id, status: 'idle' })
+    }
+  }
+
+  pushSnapshot(agent, label) {
+    agent.snapshots.push({
+      id: uid('s'), at: Date.now(), label,
+      hist: clone(agent.history), trailLen: agent.trail.length
+    })
+    if (agent.snapshots.length > MAX_SNAPSHOTS) agent.snapshots.shift()
+  }
+
+  // ────────────────────────────── 执行循环（检查点在这里）
+
+  async loop(agent, prov) {
+    const sys = { role: 'system', content: this.systemPrompt(agent) }
+
+    for (let step = 0; step < agent.maxSteps; step++) {
+      if (agent._killed) return
+
+      // 【软检查点 · 思考前】此时历史是完整的，插话可以直接落在消息边界上
+      const pre = await this.checkpoint(agent, { site: 'thinking' })
+      if (pre.action === 'stop') return
+      if (pre.action === 'inject') this.injectUser(agent, pre.text)
+
+      const messages = [sys, ...agent.history]
+      const perm = agent.permission || 'standard'
+
+      // 只读档只给查询类工具，写文件和执行命令根本不出现
+      const baseTools = tools.SCHEMAS.filter(t => {
+        if (perm === 'read') return ['list_files', 'read_file', 'say', 'ask_user'].includes(t.function.name)
+        // 电脑操作要单独开启，默认不给
+        if (t.function.name === 'control_computer') return !!this.cfg.computerUse
+        return true
+      })
+
+      const toolList = [...baseTools]
+      if (prov.enableSearch) toolList.push(tools.WEB_SEARCH)
+      if (perm !== 'read') toolList.push(tools.GENERATE_IMAGE)
+      // 截屏用于「看屏幕」，和操作能力一起开
+      if (this.cfg.computerUse && perm !== 'read') toolList.push(tools.SEE_SCREEN)
+      const msg = await llm.chat({
+        baseUrl: prov.baseUrl,
+        apiKey: prov.apiKey,
+        model: agent.model || (prov.models && prov.models[0]) || '',
+        messages,
+        tools: toolList,
+        temperature: this.cfg.temperature,
+        enableSearch: false,  // 联网改由 web_search 工具显式触发，避免和 function calling 打架
+        signal: agent._abort?.signal
+      })
+
+      if (agent._killed) return
+
+      // 模型偶尔生成坏的 arguments（多括号 / 被截断）。必须在写回历史前规范化，
+      // 否则下一轮请求会被服务端以「arguments 不是合法 JSON」整条拒掉。
+      if (msg.tool_calls && msg.tool_calls.length) {
+        for (const tc of msg.tool_calls) {
+          const fixed = tools.parseArgs(tc.function && tc.function.arguments)
+          tc.function = tc.function || {}
+          tc.function.arguments = fixed === null ? '{}' : JSON.stringify(fixed)
+        }
+      }
+
+      agent.history.push(msg)
+      if (msg.content) {
+        this.emit({ type: 'agent_msg', agentId: agent.id, text: msg.content, final: !msg.tool_calls?.length })
+      }
+      if (!msg.tool_calls || !msg.tool_calls.length) return
+
+      let replan = false
+      for (let i = 0; i < msg.tool_calls.length; i++) {
+        const tc = msg.tool_calls[i]
+        if (agent._killed) {
+          this.fillToolCalls(agent, msg.tool_calls, i, '（用户中断，未执行）')
+          return
+        }
+
+        const name = tc.function?.name || ''
+        const argsRaw = tc.function?.arguments || '{}'
+        const brief = tools.summarize(name, tools.parseArgs(argsRaw) || {})
+        this.emit({ type: 'tool_start', agentId: agent.id, name, brief, callId: tc.id })
+
+        // 【硬检查点 · 动作前】—— 真正的「动作前拦截」
+        // ask_user 本身就是征询用户，不需要再被插话拦一次
+        const gate = name === 'ask_user'
+          ? { action: 'pass' }
+          : await this.checkpoint(agent, { site: 'tool', detail: name, brief })
+
+        if (gate.action === 'stop') {
+          this.emit({ type: 'tool_end', agentId: agent.id, name, brief, callId: tc.id, ok: false, text: '已停止，未执行' })
+          this.fillToolCalls(agent, msg.tool_calls, i, '（用户中断，未执行）')
+          return
+        }
+
+        if (gate.action === 'inject') {
+          // 用户要改：这一批调用全部作废，先把 tool_calls 补齐成合法结构，再在边界上插入插话
+          this.emit({ type: 'tool_end', agentId: agent.id, name, brief, callId: tc.id, ok: false, text: '已取消，未执行' })
+          if (!gate.rolledBack) {
+            this.fillToolCalls(agent, msg.tool_calls, i, '（用户在此处插话，该操作已取消，请按新指令重新规划）')
+          }
+          this.injectUser(agent, gate.text)
+          replan = true
+          break
+        }
+
+        let res
+
+        // 标准档：执行命令必须用户点头。这是文档里「不可逆动作要确认」那条
+        if (name === 'run_command' && perm === 'standard') {
+          const cmd = String((tools.parseArgs(argsRaw) || {}).command || '')
+          const allowed = await this.confirmRun(agent, cmd)
+          if (!allowed) {
+            res = { text: '用户拒绝了这条命令。不要重试同样的命令，换个做法，或者如实告诉用户你被拦下了。', ok: false }
+          }
+        }
+
+        if (!res) {
+          try {
+            res = await tools.execute(name, argsRaw, this.toolCtx(agent))
+          } catch (err) {
+            res = { text: '工具执行失败：' + (err?.message || err), ok: false }
+          }
+        }
+
+        this.emit({
+          type: 'tool_end', agentId: agent.id, name, brief, callId: tc.id,
+          ok: res.ok, text: String(res.text || '').slice(0, 700)
+        })
+        agent.history.push({ role: 'tool', tool_call_id: tc.id, content: String(res.text || '') })
+        agent.trail.push({ kind: name, summary: `${name} ${brief}` })
+
+        // 截屏结果：把图当成一条用户消息塞进去，模型才看得到
+        if (res.image && res.image.base64) {
+          this._lastShot = res.image
+          this.emit({ type: 'shot', agentId: agent.id, image: res.image })
+          agent.history.push({
+            role: 'user',
+            content: [
+              { type: 'text', text: '（这是刚才 see_screen 截到的屏幕画面。坐标就按这张图算。）' },
+              { type: 'image_url', image_url: { url: `data:${res.image.mime || 'image/jpeg'};base64,${res.image.base64}` } }
+            ]
+          })
+        }
+
+        // 动过文件的工具执行完立刻拍一张，出事了能整片退回
+        if (res.ok && (name === 'write_file' || name === 'run_command' || name === 'generate_image')) {
+          const sid = this.snap?.commit(`${name} · ${brief}`.slice(0, 100))
+          if (sid) this.emit({ type: 'snap_added' })
+        }
+
+        if (agent._handedOff) return
+      }
+
+      if (replan) continue
+    }
+
+    this.emit({ type: 'system', agentId: agent.id, text: `${agent.name} 达到步数上限（${agent.maxSteps}），已暂停。再发一句话让它继续。` })
+  }
+
+  // ────────────────────────────── 检查点
+
+  /**
+   * 检查点：发现待处理插话就停下来问用户。
+   * 只做决策，不碰 history —— 由调用方决定在哪个消息边界插入，保证 tool_calls 有对应结果。
+   * 返回 { action: 'pass' | 'inject' | 'stop', text?, rolledBack? }
+   */
+  async checkpoint(agent, info) {
+    if (agent._killed) return { action: 'stop' }
+    if (!agent.inbox.length) return { action: 'pass' }
+
+    const merged = agent.inbox.splice(0).map(m => String(m.text || '').trim()).filter(Boolean).join('\n')
+    if (!merged) return { action: 'pass' }
+
+    this.emit({
+      type: 'checkpoint',
+      agentId: agent.id,
+      site: info.site,
+      detail: info.detail || '',
+      brief: info.brief || '',
+      progress: this.progress(agent),
+      pending: merged
+    })
+    agent.status = 'paused'
+    this.emit({ type: 'agent_status', agentId: agent.id, status: 'paused' })
+
+    const decision = await new Promise(resolve => { agent._resolve = resolve })
+    agent._resolve = null
+
+    if (decision.action === 'stop' || agent._killed) return { action: 'stop' }
+
+    agent.status = 'running'
+    this.emit({ type: 'agent_status', agentId: agent.id, status: 'running' })
+
+    if (decision.action === 'discard') {
+      this.emit({ type: 'system', text: `${agent.name} 已忽略这条插话，继续原计划。` })
+      return { action: 'pass' }
+    }
+
+    let rolledBack = false
+    if (decision.action === 'rollback') {
+      const snap = agent.snapshots[agent.snapshots.length - 1]
+      if (snap) {
+        agent.history = clone(snap.hist)
+        agent.trail = agent.trail.slice(0, snap.trailLen)
+        rolledBack = true
+        this.emit({
+          type: 'system',
+          text: `${agent.name} 已回退到「${snap.label}」（撤销最近一轮）。注意：已经写进磁盘的文件不会跟着回退——要连文件一起退，请用「存档」。`
+        })
+      }
+    }
+
+    return { action: 'inject', text: (decision.text || '').trim() || merged, rolledBack }
+  }
+
+  /** 把一批未执行的 tool_calls 补成合法结构，避免下一轮 messages 报错 */
+  fillToolCalls(agent, calls, from, content) {
+    for (let j = from; j < calls.length; j++) {
+      agent.history.push({ role: 'tool', tool_call_id: calls[j].id, content })
+    }
+  }
+
+  /** 执行命令前征求用户同意（标准权限档） */
+  async confirmRun(agent, command) {
+    agent.status = 'waiting'
+    this.emit({ type: 'confirm', agentId: agent.id, command: String(command || '').slice(0, 2000) })
+    this.emit({ type: 'agent_status', agentId: agent.id, status: 'waiting' })
+
+    const allowed = await new Promise(resolve => { agent._confirm = resolve })
+    agent._confirm = null
+
+    agent.status = 'running'
+    this.emit({ type: 'agent_status', agentId: agent.id, status: 'running' })
+    this.emit({
+      type: 'system',
+      text: allowed ? `${agent.name} 的命令已获准执行` : `${agent.name} 的命令被你拒绝了`
+    })
+    return !!allowed
+  }
+
+  confirmAnswer(agentId, allow) {
+    const agent = this.agents.get(agentId)
+    if (!agent || !agent._confirm) return false
+    const r = agent._confirm
+    agent._confirm = null
+    r(!!allow)
+    return true
+  }
+
+  /** 在消息边界插入用户插话 */
+  injectUser(agent, text) {
+    this.emit({ type: 'user_msg', agentId: agent.id, text, interrupt: true })
+    agent.history.push({ role: 'user', content: `【用户插话·以这条为准】${text}` })
+    this.pushSnapshot(agent, '插话后')
+  }
+
+  progress(agent) {
+    if (!agent.trail.length) return '刚开始，还没动手'
+    const last = agent.trail.slice(-5).map(t => t.summary.split(' ')[0] + (t.summary.includes(' ') ? ' ' + t.summary.split(' ').slice(1).join(' ').slice(0, 28) : ''))
+    return `已执行 ${agent.trail.length} 步：` + last.join(' → ')
+  }
+
+  // ────────────────────────────── 工具上下文
+
+  toolCtx(agent) {
+    const prov = this.provider(agent)
+    const rt = this
+
+    return {
+      root: this.workspace,
+      agent,
+      emit: (e) => this.emit(e),
+      computerEnabled: !!this.cfg.computerUse,
+      get lastShot() { return rt._lastShot },
+
+      // 联网检索：走应用内置的 Bing 抓取，任何模型都能用，不依赖服务商是否支持 enable_search
+      webSearch: prov && prov.enableSearch
+        ? async (query) => {
+            agent._searchCount = (agent._searchCount || 0) + 1
+            if (agent._searchCount > 4) {
+              this.emit({ type: 'system', text: `${agent.name} 已达联网检索上限（4 次），停止继续搜索` })
+              return '已经检索 4 次了。不要再调用 web_search，直接用已有信息回答；信息不足就如实告诉用户没查到。'
+            }
+            const started = Date.now()
+            try {
+              const text = await search.webSearch(query)
+              this.emit({
+                type: 'system',
+                text: `${agent.name} 联网检索「${query}」，拿到结果（${((Date.now() - started) / 1000).toFixed(1)}s）`
+              })
+              return text
+            } catch (err) {
+              this.emit({ type: 'system', text: `${agent.name} 联网检索失败：${err?.message || err}` })
+              return `检索失败：${err?.message || err}。不要换个词反复重试，直接告诉用户当前检索不可用。`
+            }
+          }
+        : null,
+
+      // 图像生成：用通道上配置的图像模型（百炼的 qwen-image 系列）
+      generateImage: prov && prov.imageModel
+        ? async (prompt) => llm.generateImage({
+            baseUrl: prov.baseUrl,
+            apiKey: prov.apiKey,
+            model: prov.imageModel,
+            prompt
+          })
+        : null,
+
+      handoff: async (targetName, note, task) => {
+        const target = this.findAgent(targetName)
+        if (!target) {
+          return `找不到成员「${targetName}」。现有成员：${[...this.agents.values()].map(a => a.name).join('、')}`
+        }
+        if (target.id === agent.id) return '不能交接给自己。'
+
+        const pkg = [
+          `【交接】来自 ${agent.name}`,
+          agent.origin ? `\n【用户原始要求】\n${agent.origin}` : '',
+          `\n【${agent.name} 的产出】\n${this.lastAnswer(agent) || '（无文字产出，见工作区文件）'}`,
+          note ? `\n【${agent.name} 的交接说明】\n${note}` : '',
+          `\n【接下来请你做】\n${task}`
+        ].filter(Boolean).join('')
+
+        this.emit({ type: 'handoff', from: agent.id, fromName: agent.name, to: target.id, toName: target.name, note, task })
+        agent._handedOff = true
+        setImmediate(() => { this.run(target, pkg, { origin: agent.origin }) })
+        return `已把后续交给 ${target.name}`
+      },
+
+      askUser: async (question, options) => {
+        agent.status = 'waiting'
+        this.emit({ type: 'agent_status', agentId: agent.id, status: 'waiting' })
+        this.emit({ type: 'decision', agentId: agent.id, question, options: (options || []).slice(0, 4) })
+        const answer = await new Promise(resolve => { agent._answer = resolve })
+        agent._answer = null
+        agent.status = 'running'
+        this.emit({ type: 'agent_status', agentId: agent.id, status: 'running' })
+        return answer
+      }
+    }
+  }
+
+  // ────────────────────────────── 外部指令
+
+  interrupt(agentId, text) {
+    const agent = this.agents.get(agentId)
+    if (!agent) return
+    if (agent.status === 'idle') { this.run(agent, text, { origin: text }); return }
+    agent.inbox.push({ id: uid('m'), text, at: Date.now() })
+    this.emit({ type: 'queued', agentId, text })
+  }
+
+  resolve(agentId, decision) {
+    const agent = this.agents.get(agentId)
+    if (!agent || !agent._resolve) return
+    const r = agent._resolve
+    agent._resolve = null
+    r(decision || { action: 'continue' })
+  }
+
+  answer(agentId, value) {
+    const agent = this.agents.get(agentId)
+    if (!agent || !agent._answer) return
+    const r = agent._answer
+    agent._answer = null
+    r(String(value ?? ''))
+  }
+
+  stop(agentId) {
+    const agent = this.agents.get(agentId)
+    if (!agent) return
+    agent._killed = true
+    try { agent._abort?.abort() } catch {}
+    if (agent._resolve) { const r = agent._resolve; agent._resolve = null; r({ action: 'stop' }) }
+    if (agent._answer) { const r = agent._answer; agent._answer = null; r('（用户中断）') }
+    if (agent._confirm) { const r = agent._confirm; agent._confirm = null; r(false) }
+    agent.status = 'idle'
+    this.emit({ type: 'agent_status', agentId: agent.id, status: 'idle' })
+    this.emit({ type: 'system', text: `${agent.name} 已被你停止。` })
+  }
+
+  /** 清空会话：停掉所有成员、丢掉所有对话历史与快照（工作区文件保留） */
+  reset() {
+    for (const a of this.agents.values()) {
+      a._killed = true
+      try { a._abort?.abort() } catch {}
+      if (a._resolve) { const r = a._resolve; a._resolve = null; r({ action: 'stop' }) }
+      if (a._answer) { const r = a._answer; a._answer = null; r('（会话已清空）') }
+      if (a._confirm) { const r = a._confirm; a._confirm = null; r(false) }
+      a.history = []
+      a.trail = []
+      a.inbox = []
+      a.snapshots = []
+      a.status = 'idle'
+    }
+    this.snapshots = []
+    this.logs = []
+
+    // 磁盘上的对话也一并清掉，产物文件保留
+    const file = this.sessionFile(this.activeWsId)
+    try { if (file && fs.existsSync(file)) fs.rmSync(file) } catch {}
+
+    this.emit({ type: 'reset', state: this.getState() })
+    this.saveSession()
+  }
+
+  // ────────────────────────────── 存档 / 回滚
+
+  listSnaps(limit = 30) {
+    return this.snap ? this.snap.list(limit) : []
+  }
+
+  commitSnap(label) {
+    if (!this.snap) return null
+    const id = this.snap.commit(String(label || '手动存档').slice(0, 100), true)
+    if (id) this.emit({ type: 'snap_added' })
+    return id
+  }
+
+  restoreSnap(sha) {
+    if (!this.snap || this.snap.kind === 'none') throw new Error('文件快照不可用')
+    this.snap.restore(sha)
+    this.emit({ type: 'snap_added' })
+    this.emit({ type: 'system', text: `工作区文件已回滚。之后的改动被丢弃了。` })
+    return true
+  }
+
+  snapshotDir() {
+    return path.join(path.dirname(store.configFile()), 'snapshots')
+  }
+
+  snapshot(label) {
+    const id = uid('snap')
+    const dir = path.join(this.snapshotDir(), id)
+    let count = 0
+    const copy = (src, dst) => {
+      fs.mkdirSync(dst, { recursive: true })
+      for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+        if (e.name === 'node_modules' || e.name === '.git') continue
+        const s = path.join(src, e.name)
+        const d = path.join(dst, e.name)
+        if (e.isDirectory()) copy(s, d)
+        else if (e.isFile()) { fs.copyFileSync(s, d); count++ }
+        if (count > 4000) throw new Error('工作区文件过多（>4000），已跳过文件快照')
+      }
+    }
+    try { copy(this.workspace, dir) } catch (err) {
+      this.emit({ type: 'system', text: '文件快照失败：' + err.message })
+    }
+
+    const chat = {}
+    for (const [aid, a] of this.agents) chat[aid] = clone(a.history)
+
+    const meta = { id, label: String(label || '手动存档').slice(0, 60), at: Date.now(), files: count }
+    fs.writeFileSync(path.join(this.snapshotDir(), id + '.json'), JSON.stringify({ ...meta, chat }, null, 2), 'utf8')
+    this.snapshots.push(meta)
+    this.emit({ type: 'snapshot', snapshot: meta })
+    return meta
+  }
+
+  restore(id) {
+    const file = path.join(this.snapshotDir(), id + '.json')
+    if (!fs.existsSync(file)) throw new Error('找不到该存档')
+    const meta = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const dir = path.join(this.snapshotDir(), id)
+
+    for (const e of fs.readdirSync(this.workspace)) {
+      fs.rmSync(path.join(this.workspace, e), { recursive: true, force: true })
+    }
+    if (fs.existsSync(dir)) {
+      const copy = (src, dst) => {
+        fs.mkdirSync(dst, { recursive: true })
+        for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+          const s = path.join(src, e.name)
+          const d = path.join(dst, e.name)
+          if (e.isDirectory()) copy(s, d)
+          else if (e.isFile()) fs.copyFileSync(s, d)
+        }
+      }
+      copy(dir, this.workspace)
+    }
+
+    for (const [aid, hist] of Object.entries(meta.chat || {})) {
+      const a = this.agents.get(aid)
+      if (a) { a.history = clone(hist); a.trail = []; a.inbox = []; a.status = 'idle' }
+    }
+
+    this.emit({ type: 'system', text: `已回滚到存档「${meta.label}」：${meta.files} 个文件 + 对话历史已恢复。` })
+    return meta
+  }
+}
+
+module.exports = { Runtime }

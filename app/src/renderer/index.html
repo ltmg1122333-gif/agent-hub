@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'" />
+<title>Agent Hub</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<header id="topbar">
+  <div class="brand"><span class="logo">◈</span><b>Agent Hub</b><span class="ver">v0.1</span></div>
+  <div class="ws" id="wsPath" title="点击打开工作区文件夹">工作区</div>
+  <div class="grow"></div>
+  <button class="tb" id="btnTheme" title="切换白天 / 夜晚">☀</button>
+  <button class="tb" id="btnResetCols" hidden title="把左右两栏恢复默认宽度">复位宽度</button>
+  <button class="tb" id="btnSave">存档</button>
+  <button class="tb" id="btnClear">新会话</button>
+  <button class="tb" id="btnSettings">设置</button>
+</header>
+
+<main>
+  <aside id="members">
+    <div class="sec-title">工作区 <button class="mini" id="addWs" title="新建工作区">+</button></div>
+    <div id="wsList"></div>
+    <div class="sec-title gap">成员</div>
+    <div id="memberList"></div>
+    <div class="sec-title gap">历史 <span style="color:var(--dim);font-size:10px;text-transform:none;letter-spacing:0">改文件时自动记</span></div>
+    <div id="snapList"><div class="empty-hint">还没有历史</div></div>
+  </aside>
+
+  <div class="resizer" data-side="left" title="拖动调整左栏宽度，双击复位"></div>
+
+  <section id="chatWrap">
+    <div id="chat">
+      <div class="welcome">
+        <div class="welcome-t">多 Agent 群聊协作平台</div>
+        <div class="welcome-s">@ 选择接收对象 → 派活 → 随时插话叫停</div>
+        <div class="welcome-hint">
+          第一步：点右上角「设置」，填一个 OpenAI 兼容的 Base URL 和 API Key。<br />
+          第二步：在下面选一个成员，输入任务，回车发送。<br />
+          第三步：它干活的任何时刻，直接打字插话 —— 会在它的下一个检查点停住。
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="resizer" data-side="right" title="拖动调整右栏宽度，双击复位"></div>
+
+  <aside id="status">
+    <div class="sec-title">运行状态</div>
+    <div id="statusList"><div class="empty-hint">全部空闲</div></div>
+  </aside>
+</main>
+
+<footer id="composer">
+  <div id="targetBar">
+    <span class="label">接收对象</span>
+    <div id="targets"></div>
+    <select id="mode" title="多选时的执行方式">
+      <option value="parallel">并行 · 各做一份</option>
+      <option value="chain">接力 · 串成一条链</option>
+    </select>
+    <button class="ctl-switch" id="btnComputer" title="允许 AI 截屏并操作鼠标键盘">
+      <span class="ctl-dot"></span><span class="ctl-text">电脑控制</span>
+    </button>
+  </div>
+  <div id="inputRow">
+    <textarea id="input" rows="1" placeholder="输入任务…  Enter 发送，Shift+Enter 换行"></textarea>
+    <button id="send" class="primary" disabled>发送</button>
+  </div>
+</footer>
+
+<!-- 设置 -->
+<div class="modal" id="modalSettings" hidden>
+  <div class="sheet">
+    <header><span>设置</span><button class="x" data-close>×</button></header>
+    <div class="body">
+      <h3>工作区 <span class="h">新建的工作区默认建在这个位置下</span></h3>
+      <div class="row">
+        <span class="fl">存放位置</span>
+        <input id="wsInput" readonly placeholder="默认 D:\AgentHubData\workspace" />
+        <button id="pickWs">选择…</button>
+        <button id="openWs">打开</button>
+      </div>
+      <p class="hint">工作区数据放在 <code>D:\AgentHubData</code>，和安装目录分开——卸载、升级、重装都不会动它。工作区在左栏管理：点「+」新建、点名字切换。</p>
+
+      <h3>API 通道 <span class="h">OpenAI 兼容协议均可</span></h3>
+      <div id="provList"></div>
+      <button class="add" id="addProv">+ 添加通道</button>
+
+      <h3>群成员</h3>
+      <div id="agentList"></div>
+      <button class="add" id="addAgent">+ 添加成员</button>
+
+      <h3>高级</h3>
+      <div class="row">
+        <label class="inline">每步上限 <input id="maxSteps" type="number" min="3" max="40" /></label>
+        <label class="inline">温度 <input id="temperature" type="number" min="0" max="2" step="0.1" /></label>
+      </div>
+
+      <div class="row" style="margin-top:10px">
+        <label class="inline" style="display:flex;align-items:center;gap:8px;width:100%">
+          <input id="computerUse" type="checkbox" style="width:auto;margin:0" />
+          <span>允许 AI 操作这台电脑（截屏 + 模拟鼠标键盘）</span>
+        </label>
+      </div>
+      <p class="hint" style="color:var(--warn)">
+        开启后，成员可以截取你的屏幕、移动鼠标、点击和打字。它会真的操作你的电脑 ——
+        只在需要它帮你点网页、填表单时打开，用完记得关掉。
+      </p>
+
+      <p class="hint">API Key 以明文保存在本机配置文件中，不会上传到任何地方。</p>
+    </div>
+    <footer>
+      <button class="ghost" data-close>取消</button>
+      <button class="primary" id="saveSettings">保存</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 新建工作区 -->
+<div class="modal" id="modalWs" hidden>
+  <div class="sheet small">
+    <header><span>新建工作区</span><button class="x" data-close>×</button></header>
+    <div class="body">
+      <div class="row">
+        <span class="fl">名字</span>
+        <input id="wsName" placeholder="如：三创杯 / dsh 短任务" />
+      </div>
+      <div class="row">
+        <span class="fl">目录</span>
+        <input id="wsDir" readonly placeholder="默认用名字建文件夹；也可以选一个已有目录" />
+        <button id="pickWsDir">选择…</button>
+      </div>
+      <p class="hint">工作区就是一个文件夹。成员在这个文件夹里读写文件、跑命令，切换工作区等于换一个项目。</p>
+    </div>
+    <footer>
+      <button class="ghost" data-close>取消</button>
+      <button class="primary" id="doCreateWs">创建</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 存档 -->
+<div class="modal" id="modalSnap" hidden>
+  <div class="sheet small">
+    <header><span>新建存档</span><button class="x" data-close>×</button></header>
+    <div class="body">
+      <input id="snapLabel" placeholder="存档名，例如：方案 A 确认前" />
+      <p class="hint">成员每改一次文件都会自动记一笔。这里手动打一个显眼的节点，方便之后整片回滚——回滚只退文件，对话不受影响。</p>
+    </div>
+    <footer>
+      <button class="ghost" data-close>取消</button>
+      <button class="primary" id="doSnap">存档</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 看大图 -->
+<div class="modal" id="modalImg" hidden>
+  <div class="img-view">
+    <div class="img-bar"><span id="bigName"></span><button class="x" data-close>×</button></div>
+    <img id="bigImg" alt="" />
+  </div>
+</div>
+
+<!-- 开启电脑控制前的风险提示 -->
+<div class="modal" id="modalRisk" hidden>
+  <div class="sheet small risk">
+    <header>
+      <span class="risk-title">⚠ 允许 AI 操作这台电脑</span>
+      <button class="x" data-close>×</button>
+    </header>
+    <div class="body">
+      <p class="risk-lead">打开之后，群里的成员将可以：</p>
+      <ul class="risk-list">
+        <li><b>截取你的整个屏幕</b>——包括屏幕上正在显示的任何内容</li>
+        <li><b>移动鼠标、点击任何按钮</b>——包括关闭窗口、确认删除</li>
+        <li><b>输入文字</b>——光标停在哪个输入框，字就打在哪儿</li>
+        <li><b>按快捷键</b>——例如 Ctrl+S、Alt+F4</li>
+      </ul>
+      <p class="risk-warn">
+        它不是"建议你点哪里"，而是<strong>真的替你点</strong>。
+        看错按钮、理解错界面，就会造成误操作，甚至数据丢失。
+      </p>
+      <p class="hint">
+        建议：只在需要它帮你点网页、填表单时开启，<b>用完立刻关掉</b>；操作时人在旁边看着。
+        想随时叫停，点一下左下角的「电脑控制 · 开」就行。
+      </p>
+    </div>
+    <footer>
+      <button class="ghost" data-close>取消</button>
+      <button class="primary danger" id="doEnableComputer">我明白风险，开启</button>
+    </footer>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
