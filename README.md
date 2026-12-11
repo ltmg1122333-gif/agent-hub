@@ -1,4 +1,4 @@
-# Agent Hub · 多 Agent 协作工作台
+# 多 Agent 协作工作台 · Agent Hub — Multi-Agent Collaboration Workbench
 
 一个把「多个大模型放在一张桌子上干活」的桌面应用，外加一个可以嵌进 DeepSeek Harness 的协作插件。
 
